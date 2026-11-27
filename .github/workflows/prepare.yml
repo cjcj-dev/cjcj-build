@@ -1,0 +1,392 @@
+name: Prepare
+'on':
+  workflow_dispatch:
+    inputs:
+      version:
+        description: SDK version
+        type: string
+        required: true
+        default: 0.0.2
+      platform:
+        description: Native base platform (leave empty to build all five)
+        type: string
+        required: false
+        default: ''
+      llvm_ref:
+        description: LLVM commit override (full SHA)
+        type: string
+        required: false
+      runtime_ref:
+        description: Runtime commit override (full SHA)
+        type: string
+        required: false
+      cjcj_ref:
+        description: cjcj source override (full commit SHA)
+        type: string
+      runner_backend:
+        description: Build runner backend
+        type: choice
+        options:
+        - github
+        - gcp
+        default: github
+      gcp_machine_type_x64:
+        description: GCE x64 machine type
+        type: string
+        default: t2d-standard-32
+      gcp_machine_type_arm64:
+        description: GCE ARM64 machine type
+        type: string
+        default: t2a-standard-32
+      gcp_provisioning_model:
+        description: GCE provisioning model
+        type: choice
+        options:
+        - spot
+        - standard
+        default: spot
+      gcp_region:
+        description: GCE x64 region
+        type: string
+        default: asia-east1
+      gcp_region_arm64:
+        description: GCE ARM64 region
+        type: string
+        default: asia-southeast1
+      gcp_windows:
+        description: Use GCE for Windows x64 as well
+        type: boolean
+        default: false
+      sccache_gcs_bucket:
+        description: Optional GCS compiler cache on GCP Linux
+        type: string
+        default: ''
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  MACHINE_X64: ${{ inputs.gcp_machine_type_x64 }}
+  MACHINE_ARM64: ${{ inputs.gcp_machine_type_arm64 }}
+  REGION_X64: ${{ inputs.gcp_region }}
+  REGION_ARM64: ${{ inputs.gcp_region_arm64 }}
+  PROVISIONING_MODEL: ${{ inputs.gcp_provisioning_model }}
+  GCP_CACHE_BUCKET: ${{ inputs.sccache_gcs_bucket || vars.SCCACHE_GCS_BUCKET }}
+  CACHE_SERVICE_ACCOUNT: ${{ vars.GCP_CACHE_SERVICE_ACCOUNT }}
+  CJCJ_REF: ${{ inputs.cjcj_ref }}
+
+jobs:
+  validate-gcp:
+    if: inputs.runner_backend == 'gcp'
+    runs-on: ubuntu-24.04
+    steps:
+    - run: ': "${GCP_PROJECT_ID:?Set GCP_PROJECT_ID in repository variables}"'
+  provision-native-base:
+    if: inputs.runner_backend == 'gcp' && (inputs.platform == '' || startsWith(inputs.platform, 'linux-') || (inputs.gcp_windows && inputs.platform == 'windows-x64'))
+    needs:
+    - validate-gcp
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(inputs.platform && format('[{0}]', toJSON(inputs.platform)) || inputs.gcp_windows && '["linux-x64","linux-aarch64","windows-x64"]' || '["linux-x64","linux-aarch64"]') }}
+    env:
+      JIT_RUNNER_NAME: ${{ format('cb-{0}-{1}-{2}-n-{3}', github.repository_id, github.run_id, github.run_attempt, matrix.slot) }}
+      GCP_PLATFORM: ${{ matrix.slot }}
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - uses: ./.github/actions/gcp-runner
+      with:
+        operation: provision
+        provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+        service-account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+        registration-token: ${{ secrets.RUNNER_REGISTRATION_PAT }}
+  native-base:
+    runs-on: |-
+      ${{ inputs.runner_backend == 'gcp' && (startsWith(matrix.platform, 'linux-') || (inputs.gcp_windows && matrix.platform == 'windows-x64')) && format('cb-{0}-{1}-{2}-n-{3}', github.repository_id, github.run_id, github.run_attempt, matrix.platform) || fromJSON('{"linux-x64":"ubuntu-22.04","linux-aarch64":"ubuntu-24.04-arm",
+                     "darwin-arm64":"macos-15","darwin-x64":"macos-15","windows-x64":"windows-2025"}')[matrix.platform] }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: |-
+          ${{ fromJSON(inputs.platform && format('[{0}]', toJSON(inputs.platform)) ||
+                      '["linux-x64","linux-aarch64","darwin-arm64","darwin-x64","windows-x64"]') }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - name: Read tool versions
+      run: node -e 'const p=require("./build/pins.json").toolchains; console.log("node="+p.node+"\nsccache="+p.sccache)' >> "$GITHUB_OUTPUT"
+      id: pins
+    - uses: actions/setup-node@v7.1.0
+      with:
+        node-version: ${{ steps.pins.outputs.node }}
+    - name: Enable GCS compiler cache
+      if: runner.environment == 'self-hosted' && runner.os == 'Linux' && env.GCP_CACHE_BUCKET != ''
+      run: |-
+        [[ "$GCP_CACHE_BUCKET" =~ ^[a-z0-9][a-z0-9._-]*[a-z0-9]$ ]] || { echo 'Invalid GCS bucket name' >&2; exit 2; }
+        {
+          echo "SCCACHE_GCS_BUCKET=$GCP_CACHE_BUCKET"
+          echo 'SCCACHE_GCS_RW_MODE=READ_WRITE'
+          echo 'SCCACHE_GCS_KEY_PREFIX=cjcj'
+        } >> "$GITHUB_ENV"
+    - name: Fetch selected source commits
+      run: |-
+        overrides=()
+        [[ -z "$CJCJ_REF" ]] || overrides+=(--override "cjcj=$CJCJ_REF")
+        [[ -z "$LLVM_REF" ]] || overrides+=(--override "llvm=$LLVM_REF")
+        [[ -z "$RUNTIME_REF" ]] || overrides+=(--override "runtime=$RUNTIME_REF")
+        node build/setup.mjs sources --repos cjcj,compiler,llvm,runtime,bounds,flatbuffers --out ../src "${overrides[@]}"
+        mkdir -p ../base
+        git -C ../src/cjcj rev-parse HEAD > ../base/cjcj.ref
+        git -C ../src/llvm rev-parse HEAD > ../base/llvm.ref
+        git -C ../src/runtime rev-parse HEAD > ../base/runtime.ref
+        echo "llvm=$(cat ../base/llvm.ref)" >> "$GITHUB_OUTPUT"
+      env:
+        LLVM_REF: ${{ inputs.llvm_ref }}
+        RUNTIME_REF: ${{ inputs.runtime_ref }}
+      id: sources
+    - name: Install Visual C++ prerequisites on the Windows VM
+      if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+      shell: pwsh
+      run: |-
+        & choco install visualstudio2022-workload-vctools --package-parameters '--includeRecommended' -y --no-progress
+        if ($LASTEXITCODE -notin @(0,3010)) { throw "Visual C++ tools install: $LASTEXITCODE" }
+    - uses: ./.github/actions/native-windows-tools
+      with:
+        native-compiler: 'true'
+      if: runner.os == 'Windows'
+    - name: Install build dependencies
+      run: node build/setup.mjs deps --platform "$PLATFORM" --mode prepare
+    - uses: ./.github/actions/sccache
+      with:
+        component: native
+        platform: ${{ matrix.platform }}
+        pin: ${{ steps.sources.outputs.llvm }}
+        sccache-version: ${{ steps.pins.outputs.sccache }}
+        cache-size: 5G
+    - name: Install bootstrap SDK
+      run: node build/setup.mjs host-sdk --platform "$PLATFORM" --out ../base/host
+    - name: Build the runtime
+      run: node build/build-runtime.mjs --platform "$PLATFORM" --sources ../src --out ../base/runtime --language-inputs ../language
+    - name: Archive deferred runtime test inputs
+      if: runner.os == 'Linux'
+      run: node build/setup.mjs pack --archive runtime-tests.tar --dir ../language
+    - uses: actions/upload-artifact@v7.0.2
+      if: runner.os == 'Linux'
+      with:
+        name: runtime-tests-${{ matrix.platform }}
+        path: runtime-tests.tar
+        compression-level: 0
+        if-no-files-found: error
+    - name: Build LLVM, CJDB and the compiler shim
+      run: node build/build-llvm.mjs --platform "$PLATFORM" --sources ../src --out ../base/native --work ../native-work --source ../src/cjcj
+    - name: Install cjbind
+      run: node build/setup.mjs cjbind --platform "$PLATFORM" --host-sdk ../base/host --out ../base/tools
+    - name: Archive native base
+      run: node build/setup.mjs pack --archive native-base.tar --dir ../base
+    - uses: actions/upload-artifact@v7.0.2
+      with:
+        name: native-base-${{ matrix.platform }}
+        path: native-base.tar
+        if-no-files-found: error
+        compression-level: 0
+    - uses: ./.github/actions/sccache
+      with:
+        mode: report
+        component: native
+        platform: ${{ matrix.platform }}
+        require-compiles: ${{ job.status == 'success' }}
+        save: ${{ job.status == 'success' }}
+      if: always()
+    needs:
+    - validate-gcp
+    - provision-native-base
+    if: ${{ !cancelled() && (inputs.runner_backend == 'github' || needs.validate-gcp.result == 'success') && (needs.provision-native-base.result == 'success' || needs.provision-native-base.result == 'skipped') }}
+  teardown-native-base:
+    if: always() && inputs.runner_backend == 'gcp' && (inputs.platform == '' || startsWith(inputs.platform, 'linux-') || (inputs.gcp_windows && inputs.platform == 'windows-x64')) && needs.provision-native-base.result != 'skipped'
+    needs:
+    - provision-native-base
+    - native-base
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(inputs.platform && format('[{0}]', toJSON(inputs.platform)) || inputs.gcp_windows && '["linux-x64","linux-aarch64","windows-x64"]' || '["linux-x64","linux-aarch64"]') }}
+    env:
+      JIT_RUNNER_NAME: ${{ format('cb-{0}-{1}-{2}-n-{3}', github.repository_id, github.run_id, github.run_attempt, matrix.slot) }}
+      GCP_PLATFORM: ${{ matrix.slot }}
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - uses: ./.github/actions/gcp-runner
+      with:
+        operation: teardown
+        provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+        service-account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+        registration-token: ${{ secrets.RUNNER_REGISTRATION_PAT }}
+  provision-ci-sdk:
+    if: inputs.runner_backend == 'gcp' && (inputs.platform == '' || inputs.platform == 'linux-x64' || inputs.platform == 'linux-aarch64')
+    needs:
+    - validate-gcp
+    - native-base
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(inputs.platform && format('[{0}]', toJSON(inputs.platform)) || '["linux-x64","linux-aarch64"]') }}
+    env:
+      JIT_RUNNER_NAME: ${{ format('cb-{0}-{1}-{2}-s-{3}', github.repository_id, github.run_id, github.run_attempt, matrix.slot) }}
+      GCP_PLATFORM: ${{ matrix.slot }}
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - uses: ./.github/actions/gcp-runner
+      with:
+        operation: provision
+        provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+        service-account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+        registration-token: ${{ secrets.RUNNER_REGISTRATION_PAT }}
+  ci-sdk:
+    if: ${{ !cancelled() && (inputs.platform == '' || inputs.platform == 'linux-x64' || (inputs.runner_backend == 'gcp' && inputs.platform == 'linux-aarch64')) && (inputs.runner_backend == 'github' || needs.validate-gcp.result == 'success') && needs.native-base.result == 'success' && (needs.provision-ci-sdk.result == 'success' || needs.provision-ci-sdk.result == 'skipped') }}
+    needs:
+    - validate-gcp
+    - native-base
+    - provision-ci-sdk
+    runs-on: ${{ inputs.runner_backend == 'gcp' && (startsWith(matrix.platform, 'linux-') || (inputs.gcp_windows && matrix.platform == 'windows-x64')) && format('cb-{0}-{1}-{2}-s-{3}', github.repository_id, github.run_id, github.run_attempt, matrix.platform) || fromJSON('{"linux-x64":"ubuntu-24.04","linux-aarch64":"ubuntu-24.04-arm"}')[matrix.platform] }}
+    env:
+      CJCJ_HEAP_SIZE: ${{ vars.cjHeapSize }}
+      cjHeapSwap: 'on'
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ inputs.version }}
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - name: Read tool versions
+      run: node -e 'const p=require("./build/pins.json").toolchains; console.log("node="+p.node+"\nsccache="+p.sccache)' >> "$GITHUB_OUTPUT"
+      id: pins
+    - uses: actions/setup-node@v7.1.0
+      with:
+        node-version: ${{ steps.pins.outputs.node }}
+    - name: Enable GCS compiler cache
+      if: runner.environment == 'self-hosted' && runner.os == 'Linux' && env.GCP_CACHE_BUCKET != ''
+      run: |-
+        [[ "$GCP_CACHE_BUCKET" =~ ^[a-z0-9][a-z0-9._-]*[a-z0-9]$ ]] || { echo 'Invalid GCS bucket name' >&2; exit 2; }
+        {
+          echo "SCCACHE_GCS_BUCKET=$GCP_CACHE_BUCKET"
+          echo 'SCCACHE_GCS_RW_MODE=READ_WRITE'
+          echo 'SCCACHE_GCS_KEY_PREFIX=cjcj'
+        } >> "$GITHUB_ENV"
+    - uses: ./.github/actions/sccache
+      if: runner.environment == 'self-hosted' && runner.os == 'Linux' && env.GCP_CACHE_BUCKET != ''
+      with:
+        component: ci-sdk
+        platform: ${{ matrix.platform }}
+        sccache-version: ${{ steps.pins.outputs.sccache }}
+    - name: Enable Linux bootstrap swap
+      if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+      run: node build/setup.mjs swap
+    - uses: actions/download-artifact@v8.0.2
+      with:
+        name: native-base-${{ matrix.platform }}
+    - name: Unpack native base
+      run: |-
+        mkdir -p ../base
+        node build/setup.mjs unpack --archive native-base.tar --dir ../base
+        rm native-base.tar
+    - name: Fetch bootstrap and SDK sources
+      run: |-
+        overrides=()
+        [[ -z "$CJCJ_REF" ]] || overrides+=(--override "cjcj=$CJCJ_REF")
+        node build/setup.mjs sources --out ../src --repos cjcj,runtime,bounds,pcre2,tools,stdx,javaInterop,compiler --override "runtime=$(cat ../base/runtime.ref)" "${overrides[@]}"
+        test "$(git -C ../src/cjcj rev-parse HEAD)" = "$(cat ../base/cjcj.ref)" || { echo "::error::cjcj_ref must match the Prepare native shim"; exit 1; }
+    - uses: ./.github/actions/native-windows-tools
+      with:
+        native-compiler: 'true'
+      if: runner.os == 'Windows'
+    - name: Install build dependencies
+      run: node build/setup.mjs deps --platform "$PLATFORM" --mode full
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '17'
+      if: env.PLATFORM == 'linux-x64' || env.PLATFORM == 'windows-x64'
+    - name: Build H1 with the official SDK
+      run: node build/build-compiler.mjs --stage stage0 --host-sdk ../base/host --native ../base/native --runtime ../base/runtime --out ../stage0 --source ../src/cjcj
+    - name: Bootstrap the standard library
+      run: |-
+        node build/build-stdlib.mjs --stage std-bootstrap --sources ../src --runtime ../base/runtime --sdk ../stage0 --out ../initial
+        rm -rf ../stage0 ../stage0.target
+    - name: Rebuild the standard library using the bootstrap modules
+      run: node build/build-stdlib.mjs --stage stage1-std --sources ../src --runtime ../base/runtime --sdk ../initial --out ../stage1
+    - name: Build stage 2
+      run: |-
+        node build/build-compiler.mjs --stage stage2 --sdk ../initial --std ../stage1 --native ../base/native --host-sdk ../base/host --out ../stage2 --version "$VERSION" --source ../src/cjcj
+        rm -rf ../initial ../stage1
+    - name: Build final std
+      run: node build/build-stdlib.mjs --stage stage3-std --sources ../src --runtime ../base/runtime --sdk ../stage2 --include ../base/native/include --local-mode-api --out ../final-std
+    - name: Build stage 3
+      run: |-
+        node build/build-compiler.mjs --stage stage3 --sdk ../stage2 --std ../final-std --native ../base/native --host-sdk ../base/host --out ../host-sdk --version "$VERSION" --source ../src/cjcj
+        rm -rf ../stage2 ../final-std
+    - name: Prepare the Java annotation processor
+      run: mvn -q dependency:copy -Dartifact=org.projectlombok:lombok:1.18.36 -DoutputDirectory=../jars
+      if: env.PLATFORM == 'linux-x64' || env.PLATFORM == 'windows-x64'
+    - name: Build stdx, SDK tools and applicable interop libraries
+      run: |-
+        suffix=""
+        [[ "$PLATFORM" != windows-x64 ]] || suffix=.exe
+        node build/build-extras.mjs --sdk ../host-sdk --include ../base/native/include --host-sdk ../base/host --sources ../src --cjbind "../base/tools/cjbind$suffix" --lombok ../jars/lombok-1.18.36.jar --source ../src/cjcj
+    - name: Package and smoke test the CI SDK
+      run: |-
+        node build/package-sdk.mjs --sdk ../host-sdk --compiler-source ../src/compiler --version "$VERSION" --out ../dist
+        mkdir -p ../ci-sdk
+        node build/setup.mjs unpack --archive "../dist/cjcj-$VERSION-$PLATFORM.tar.gz" --dir ../ci-sdk --sdk-root cangjie
+        node build/test-sdk.mjs --sdk ../ci-sdk/cangjie --mode smoke --source ../src/cjcj
+        mv "../dist/cjcj-$VERSION-$PLATFORM.tar.gz" ci-sdk.tar.gz
+    - uses: actions/upload-artifact@v7.0.2
+      with:
+        name: ci-sdk-${{ matrix.platform }}
+        path: ci-sdk.tar.gz
+        if-no-files-found: error
+        compression-level: 0
+    - name: Flush GCS compiler cache
+      if: always() && runner.environment == 'self-hosted' && runner.os == 'Linux' && env.GCP_CACHE_BUCKET != '' && env.SCCACHE_PATH != ''
+      run: '"$SCCACHE_PATH" --show-stats && "$SCCACHE_PATH" --stop-server'
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platform && format('[{0}]', toJSON(inputs.platform)) || inputs.runner_backend == 'gcp' && '["linux-x64","linux-aarch64"]' || '["linux-x64"]') }}
+  teardown-ci-sdk:
+    if: always() && inputs.runner_backend == 'gcp' && (inputs.platform == '' || inputs.platform == 'linux-x64' || inputs.platform == 'linux-aarch64') && needs.provision-ci-sdk.result != 'skipped'
+    needs:
+    - provision-ci-sdk
+    - ci-sdk
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(inputs.platform && format('[{0}]', toJSON(inputs.platform)) || '["linux-x64","linux-aarch64"]') }}
+    env:
+      JIT_RUNNER_NAME: ${{ format('cb-{0}-{1}-{2}-s-{3}', github.repository_id, github.run_id, github.run_attempt, matrix.slot) }}
+      GCP_PLATFORM: ${{ matrix.slot }}
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - uses: ./.github/actions/gcp-runner
+      with:
+        operation: teardown
+        provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+        service-account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+        registration-token: ${{ secrets.RUNNER_REGISTRATION_PAT }}

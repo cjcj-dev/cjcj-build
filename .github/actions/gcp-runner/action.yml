@@ -1,0 +1,59 @@
+name: Manage a single GCP runner
+description: Register and boot a JIT runner, or remove its VM and registration on the hosted controller.
+inputs:
+  operation:
+    description: provision or teardown
+    required: true
+  provider:
+    description: WIF provider resource name
+    required: true
+  service-account:
+    description: Controller service account
+    required: true
+  registration-token:
+    description: Repository runner administration token
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        : "${GCP_PROJECT_ID:?Set GCP_PROJECT_ID in repository variables}"
+    - uses: google-github-actions/auth@v3
+      with:
+        project_id: ${{ env.GCP_PROJECT_ID }}
+        workload_identity_provider: ${{ inputs.provider }}
+        service_account: ${{ inputs.service-account }}
+    - uses: google-github-actions/setup-gcloud@v3
+    - if: inputs.operation == 'provision'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.registration-token }}
+      run: |
+        set -euo pipefail
+        case "$GCP_PLATFORM" in
+          linux-x64) OS=Linux; ARCH=X64; template=runner-linux.template.yml;;
+          linux-aarch64) OS=Linux; ARCH=ARM64; template=runner-linux.template.yml;;
+          windows-x64) OS=Windows; ARCH=X64; template=runner-windows.template.ps1;;
+          *) echo "::error::Unsupported platform: $GCP_PLATFORM"; exit 2;;
+        esac
+        export OS ARCH INSTANCE_NAME="$JIT_RUNNER_NAME" RUNNER_LABEL="$JIT_RUNNER_NAME"
+        export MACHINE_TYPE="$MACHINE_X64" REGION="$REGION_X64"
+        if [[ $ARCH == ARM64 ]]; then MACHINE_TYPE=$MACHINE_ARM64; REGION=$REGION_ARM64; fi
+        version=$(gh api repos/actions/runner/releases/latest --jq .tag_name)
+        export RUNNER_VERSION="${version#v}"
+        jit=$(.github/scripts/generate-jit.sh "$GITHUB_REPOSITORY" "$JIT_RUNNER_NAME")
+        echo "::add-mask::$jit"
+        export CLOUD_INIT
+        CLOUD_INIT=$(mktemp "$RUNNER_TEMP/runner-init.XXXXXX")
+        trap 'rm -f "$CLOUD_INIT"' EXIT
+        JIT="$jit" ARCH="${ARCH,,}" .github/scripts/render-cloud-init.sh ".github/cloud-init/$template" "$CLOUD_INIT"
+        OS="${OS,,}" ARCH="${ARCH,,}" SCCACHE_GCS_BUCKET="$GCP_CACHE_BUCKET" .github/scripts/gcp-provision-vm.sh
+        timeout=1200
+        [[ $OS != Windows ]] || timeout=5400
+        .github/scripts/wait-for-runner.sh "$GITHUB_REPOSITORY" "$JIT_RUNNER_NAME" "$timeout"
+    - if: inputs.operation == 'teardown'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.registration-token }}
+      run: .github/scripts/gcp-teardown.sh "$GITHUB_REPOSITORY" "$JIT_RUNNER_NAME" "$GITHUB_RUN_ID"

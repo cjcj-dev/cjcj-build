@@ -1,0 +1,280 @@
+/*
+ * The native compiler configures macro coroutine stacks in
+ * InvokeRuntime::CallRuntime (InvokeUtilCJNative.cpp:151-168).  A self-hosted
+ * compiler must apply the same default before its process runtime starts.
+ */
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+
+#include <stdlib.h>
+#include <ctype.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifndef _WIN32
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+
+/* This state belongs to a pthread, not a movable Cangjie coroutine. */
+typedef struct {
+    stack_t previous;
+    void* memory;
+    size_t size;
+} CompilerSignalStack;
+
+static pthread_key_t signalStackKey;
+static pthread_once_t signalStackOnce = PTHREAD_ONCE_INIT;
+static int signalStackKeyError;
+
+static void ReleaseCompilerSignalStack(void* value)
+{
+    CompilerSignalStack* owned = value;
+    stack_t current;
+    if (sigaltstack(NULL, &current) != 0) {
+        /* An unverified registration must never be left pointing to freed memory. */
+        fprintf(stderr, "cjc: cannot query signal stack at thread exit; retaining memory (errno=%d)\n", errno);
+        return;
+    }
+    if (current.ss_sp == owned->memory && !(current.ss_flags & SS_DISABLE)) {
+        if (sigaltstack(&owned->previous, NULL) != 0) {
+            fprintf(stderr, "cjc: cannot restore signal stack at thread exit; retaining memory (errno=%d)\n", errno);
+            return;
+        }
+    }
+    /* A replacement installed by somebody else is left intact. */
+    free(owned->memory);
+    free(owned);
+}
+
+static void InitializeCompilerSignalStackKey(void)
+{
+    signalStackKeyError = pthread_key_create(&signalStackKey, ReleaseCompilerSignalStack);
+}
+
+/* One C2N call covers the whole decision: no CJ safepoint/migration between
+ * querying this pthread's registration and installing its private buffer.
+ * Returns an errno/pthread error number; it never calls back into Cangjie. */
+int CJCJ_EnsureAltSignalStack(void)
+{
+    stack_t current;
+    if (sigaltstack(NULL, &current) != 0) {
+        return errno;
+    }
+    if (current.ss_flags & SS_ONSTACK) {
+        return 0;
+    }
+    size_t minimum = MINSIGSTKSZ > 8192 ? MINSIGSTKSZ : 8192;
+#ifdef _SC_MINSIGSTKSZ
+    long kernelMinimum = sysconf(_SC_MINSIGSTKSZ);
+    if (kernelMinimum > 0 && (size_t)kernelMinimum > minimum) {
+        minimum = (size_t)kernelMinimum;
+    }
+#endif
+    if (!(current.ss_flags & SS_DISABLE) && current.ss_sp != NULL && current.ss_size >= minimum) {
+        return 0;
+    }
+    int error = pthread_once(&signalStackOnce, InitializeCompilerSignalStackKey);
+    if (error != 0 || signalStackKeyError != 0) {
+        return error != 0 ? error : signalStackKeyError;
+    }
+    CompilerSignalStack* owned = pthread_getspecific(signalStackKey);
+    if (owned == NULL) {
+        owned = calloc(1, sizeof(*owned));
+        if (owned == NULL) {
+            return ENOMEM;
+        }
+        owned->size = SIGSTKSZ > minimum ? SIGSTKSZ : minimum;
+        owned->memory = malloc(owned->size);
+        if (owned->memory == NULL) {
+            free(owned);
+            return ENOMEM;
+        }
+        error = pthread_setspecific(signalStackKey, owned);
+        if (error != 0) {
+            free(owned->memory);
+            free(owned);
+            return error;
+        }
+    }
+    owned->previous = current;
+    stack_t replacement = {.ss_sp = owned->memory, .ss_flags = 0, .ss_size = owned->size};
+    if (sigaltstack(&replacement, NULL) != 0) {
+        /* Keep ownership in the pthread key even on failure, for retry/exit. */
+        return errno;
+    }
+    return 0;
+}
+#endif
+
+#define UNIT_LEN 2
+#define KB 1024
+#define MB (KB * KB)
+#define CO_STACK_SIZE (4 * KB)
+#define G_MIN_STACK_SIZE 64
+#define G_MAX_STACK_SIZE (1UL * MB)
+
+#ifndef CJCJ_COMMIT
+#define CJCJ_COMMIT "unknown"
+#endif
+
+#ifdef _WIN32
+#if defined(__GNUC__)
+__declspec(dllexport) __attribute__((used))
+#else
+__declspec(dllexport)
+#endif
+const char g_cjcjProvenance[] = "CJCJ-COMMIT:" CJCJ_COMMIT;
+#else
+__attribute__((used, visibility("default")))
+const char g_cjcjProvenance[] = "CJCJ-COMMIT:" CJCJ_COMMIT;
+#endif
+
+static size_t GetSizeFromEnv(const char* value)
+{
+    char* compact = malloc(strlen(value) + 1);
+    size_t src = 0;
+    size_t dst = 0;
+    while (value[src] != '\0') {
+        if (value[src] != ' ') {
+            compact[dst++] = value[src];
+        }
+        ++src;
+    }
+    compact[dst] = '\0';
+    if (dst <= UNIT_LEN) {
+        free(compact);
+        return SIZE_MAX;
+    }
+
+    char* unit = compact + dst - UNIT_LEN;
+    unit[0] = (char)tolower((unsigned char)unit[0]);
+    unit[1] = (char)tolower((unsigned char)unit[1]);
+    if (strcmp(unit, "kb") != 0 && strcmp(unit, "mb") != 0 && strcmp(unit, "gb") != 0) {
+        free(compact);
+        return SIZE_MAX;
+    }
+    char unitKind = unit[0];
+    *unit = '\0';
+
+    char* end = NULL;
+    long number = strtol(compact, &end, 10);
+    if (end == compact || *end != '\0' || number < INT32_MIN || number > INT32_MAX) {
+        free(compact);
+        return SIZE_MAX;
+    }
+    if (number <= 0) {
+        free(compact);
+        return 0;
+    }
+    if (unitKind == 'm') {
+        size_t size = (size_t)number * KB;
+        free(compact);
+        return size;
+    }
+    if (unitKind == 'g') {
+        size_t size = (size_t)number * MB;
+        free(compact);
+        return size;
+    }
+    size_t size = (size_t)number;
+    free(compact);
+    return size;
+}
+
+static size_t GetStackSizeFromEnv(const char* name)
+{
+    const char* value = getenv(name);
+    if (value == NULL) {
+        return CO_STACK_SIZE;
+    }
+    size_t stackSize = GetSizeFromEnv(value);
+    if (stackSize == SIZE_MAX) {
+        return CO_STACK_SIZE;
+    }
+    if (stackSize < G_MIN_STACK_SIZE || stackSize > G_MAX_STACK_SIZE) {
+        return CO_STACK_SIZE;
+    }
+    return stackSize;
+}
+
+#if defined(__linux__)
+/* Heap syntax follows the consumed runtime's CString::ParseSizeFromEnv,
+ * not the independent coroutine-stack parser above. In particular, positive
+ * digit strings are converted with base 0 (a leading zero means octal). */
+static int CompilerHeapKilobytes(const char* hard, size_t* result)
+{
+    if (hard == NULL) return 0;
+    char* compact = malloc(strlen(hard) + 1);
+    if (compact == NULL) abort();
+    size_t n = 0;
+    for (size_t i = 0; hard[i] != '\0'; ++i) {
+        if (hard[i] != ' ') compact[n++] = hard[i];
+    }
+    compact[n] = '\0';
+    if (n <= 2) { free(compact); return 0; }
+    const char unit = (char)tolower((unsigned char)compact[n - 2]);
+    if (tolower((unsigned char)compact[n - 1]) != 'b' ||
+        (unit != 'k' && unit != 'm' && unit != 'g')) {
+        free(compact); return 0;
+    }
+    compact[n - 2] = '\0';
+    size_t firstDigit = compact[0] == '+' ? 1 : 0;
+    if (firstDigit == n - 2) { free(compact); return 0; }
+    for (size_t i = firstDigit; i < n - 2; ++i) {
+        if (compact[i] < '0' || compact[i] > '9') { free(compact); return 0; }
+    }
+    /* Preserve runtime base-0 conversion (including partial conversion), but
+     * never turn zero or overflowing requests into valid compiler defaults.
+     * Unrecognized requests must reach the original runtime unchanged. */
+    const int savedErrno = errno;
+    errno = 0;
+    const unsigned long parsed = strtoul(compact, NULL, 0);
+    const int overflow = errno == ERANGE;
+    errno = savedErrno;
+    free(compact);
+    if (overflow || parsed == 0 || parsed > SIZE_MAX) return 0;
+    const size_t scale = unit == 'g' ? MB : unit == 'm' ? KB : 1;
+    if (parsed > SIZE_MAX / scale) return 0;
+    const size_t kilobytes = (size_t)parsed * scale;
+    if (kilobytes > SIZE_MAX / KB) return 0;
+    *result = kilobytes;
+    return 1;
+}
+
+__attribute__((visibility("hidden"))) int CJCJ_CompilerHeapAboveSoftDefault(const char* hard)
+{
+    size_t size;
+    return CompilerHeapKilobytes(hard, &size) && size > 8 * MB;
+}
+
+__attribute__((visibility("hidden"))) int CJCJ_CompilerHeapBelowMinimum(const char* hard)
+{
+    size_t size;
+    return hard == NULL || (CompilerHeapKilobytes(hard, &size) && size < 4 * MB);
+}
+#endif
+
+#ifdef _WIN32
+static void __cdecl CallRuntime(void);
+#pragma section(".CRT$XCU", read)
+__declspec(allocate(".CRT$XCU")) void(__cdecl* CallRuntimeInitializer)(void) = CallRuntime;
+
+static void __cdecl CallRuntime(void)
+{
+    char stackSize[32];
+    (void)snprintf(stackSize, sizeof(stackSize), "%zukb", GetStackSizeFromEnv("CJSTACKSIZE"));
+    (void)_putenv_s("CJSTACKSIZE", stackSize);
+}
+#else
+__attribute__((constructor)) static void CallRuntime(void)
+{
+    char stackSize[32];
+    (void)snprintf(stackSize, sizeof(stackSize), "%zukb", GetStackSizeFromEnv("cjStackSize"));
+    (void)setenv("cjStackSize", stackSize, 1);
+}
+#endif

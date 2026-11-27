@@ -1,0 +1,29 @@
+name: CI
+'on': [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  stages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+      - name: Install YAML parser
+        run: sudo apt-get update -qq && sudo apt-get install -y python3-yaml
+      - name: Check stage programs
+        run: for stage in build/*.mjs; do node --check "$stage"; done
+      - name: Parse workflows
+        run: |
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+          workflows = sorted(Path('.github/workflows').glob('*.yml'))
+          assert len(workflows) == 4
+          for file in workflows:
+              assert yaml.safe_load(file.read_text())['jobs'], file
+          PY
+      - name: Check runner scripts
+        run: for script in .github/scripts/*.sh; do bash -n "$script"; done
+      - run: node --test tests/sdk_build/stages.test.mjs
