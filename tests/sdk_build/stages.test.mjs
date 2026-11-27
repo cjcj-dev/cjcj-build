@@ -927,7 +927,7 @@ test('WASI builds std.core without compiler sources or an include argument',linu
 });
 
 test('the cjcj checkout is pinned independently of the build repository',()=>{
-  assert.deepEqual(loadPins().repos.cjcj,{url:'https://github.com/cjcj-dev/cjcj.git',sha:'2a1badfc8c98bc8a3afb0e169c706a3f268a5343'});
+  assert.deepEqual(loadPins().repos.cjcj,{url:'https://github.com/cjcj-dev/cjcj.git',sha:'e9bac8ab205bfd3c935d9b253a81ccf16c714e9b'});
 });
 
 test('compiler heap changes policy above 20 GiB only',()=>{

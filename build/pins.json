@@ -3,7 +3,7 @@
   "repos": {
     "cjcj": {
       "url": "https://github.com/cjcj-dev/cjcj.git",
-      "sha": "2a1badfc8c98bc8a3afb0e169c706a3f268a5343"
+      "sha": "e9bac8ab205bfd3c935d9b253a81ccf16c714e9b"
     },
     "llvm": {
       "url": "https://github.com/cjcj-dev/cjcj-llvm.git",
