@@ -15,6 +15,8 @@ try {
   Invoke-WebRequest -UseBasicParsing "https://github.com/actions/runner/releases/download/v__RUNNER_VERSION__/actions-runner-win-__ARCH__-__RUNNER_VERSION__.zip" -OutFile runner.zip
   Expand-Archive runner.zip -DestinationPath . -Force
   Remove-Item runner.zip
+  $env:HOME = 'C:\actions-runner\home'
+  New-Item -ItemType Directory -Force -Path $env:HOME | Out-Null
   & .\run.cmd --jitconfig '__JIT__'
   if ($LASTEXITCODE -ne 0) { throw "Runner exited: $LASTEXITCODE" }
 } finally {

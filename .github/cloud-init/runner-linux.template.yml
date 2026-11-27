@@ -8,8 +8,9 @@ write_files:
       set -euo pipefail
       trap 'shutdown -h +2' EXIT
       export DEBIAN_FRONTEND=noninteractive
+      printf 'DPkg::Lock::Timeout "120";\n' >/etc/apt/apt.conf.d/99lock-timeout
       apt-get update -qq
-      apt-get install -y curl ca-certificates git jq tar unzip nodejs sudo gh maven build-essential zip
+      apt-get install -y curl ca-certificates git jq tar unzip nodejs sudo gh maven build-essential zip xz-utils zstd
       useradd --create-home --shell /bin/bash runner
       echo 'runner ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/runner
       chmod 0440 /etc/sudoers.d/runner

@@ -50,7 +50,8 @@ runs:
         JIT="$jit" ARCH="${ARCH,,}" .github/scripts/render-cloud-init.sh ".github/cloud-init/$template" "$CLOUD_INIT"
         OS="${OS,,}" ARCH="${ARCH,,}" SCCACHE_GCS_BUCKET="$GCP_CACHE_BUCKET" .github/scripts/gcp-provision-vm.sh
         timeout=1200
-        [[ $OS != Windows ]] || timeout=5400
+        # Leave time for Windows setup within the GitHub JIT token's 3600s lifetime.
+        [[ $OS != Windows ]] || timeout=2700
         .github/scripts/wait-for-runner.sh "$GITHUB_REPOSITORY" "$JIT_RUNNER_NAME" "$timeout"
     - if: inputs.operation == 'teardown'
       shell: bash

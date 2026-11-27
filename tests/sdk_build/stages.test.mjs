@@ -959,19 +959,35 @@ test('runner scripts have executable modes and parse in Bash',linux,()=>{
     const r=spawnSync('bash',['-n',f],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);
   }
 });
-for(const [os,arch,ext] of [['linux','x64','yml'],['linux','arm64','yml'],['windows','x64','ps1']]){
+function renderBootstrap(t,os,arch,jit,version){
+  const out=fixture(t)+'/cloud-init',ext=os==='linux'?'yml':'ps1';
+  const res=spawnSync(scripts+'/render-cloud-init.sh',[path.join(repo,'.github/cloud-init/runner-'+os+'.template.'+ext),out],
+    {env:{...process.env,JIT:jit,ARCH:arch,RUNNER_VERSION:version},encoding:'utf8'});
+  assert.equal(res.status,0,res.stderr);
+  return os==='linux'?yamlFile(out).write_files[0].content:fs.readFileSync(out,'utf8');
+}
+test('Linux bootstrap configures the dpkg lock before apt and installs both codecs',linux,t=>{
+  const body=renderBootstrap(t,'linux','x64','YQ==','2.123.4');
+  const firstApt=body.search(/^apt-get update\b/m);
+  assert.ok(firstApt>=0);
+  assert.match(body.slice(0,firstApt),/^printf 'DPkg::Lock::Timeout "120";\\n' >\s*\/etc\/apt\/apt\.conf\.d\/99lock-timeout$/m);
+  const packages=body.match(/^apt-get install -y (.+)$/m)?.[1].split(/\s+/)??[];
+  for(const pkg of ['xz-utils','zstd'])assert.ok(packages.includes(pkg),pkg);
+});
+for(const [os,arch] of [['linux','x64'],['linux','arm64'],['windows','x64']]){
   test('render JIT bootstrap for '+os+'/'+arch,linux,t=>{
-    const out=fixture(t)+'/cloud-init',jit='Y29uZmln+/==',version='2.123.4';
-    const res=spawnSync(scripts+'/render-cloud-init.sh',[path.join(repo,'.github/cloud-init/runner-'+os+'.template.'+ext),out],
-      {env:{...process.env,JIT:jit,ARCH:arch,RUNNER_VERSION:version},encoding:'utf8'});
-    assert.equal(res.status,0,res.stderr);
-    const body=os==='linux'?yamlFile(out).write_files[0].content:fs.readFileSync(out,'utf8');
+    const jit='Y29uZmln+/==',version='2.123.4',body=renderBootstrap(t,os,arch,jit,version);
     assert.ok(body.includes('actions-runner-'+(os==='linux'?'linux':'win')+'-'+arch+'-'+version));
     assert.ok(body.includes("--jitconfig '"+jit+"'"));assert.doesNotMatch(body,/__(?:ARCH|RUNNER_VERSION|JIT)__/);
     if(os==='linux'){
       assert.match(body,/trap 'shutdown -h \+2' EXIT/);
       assert.equal(spawnSync('bash',['-n'],{input:body}).status,0);
-    }else assert.match(body,/finally\s*\{\s*Stop-Computer -Force/);
+    }else{
+      const beforeRun=body.split(/^\s*& \.\\run\.cmd --jitconfig /m);
+      assert.equal(beforeRun.length,2);
+      assert.match(beforeRun[0],/^\s*\$env:HOME = 'C:\\actions-runner\\home'\s*\n\s*New-Item -ItemType Directory -Force -Path \$env:HOME\b/m);
+      assert.match(body,/finally\s*\{\s*Stop-Computer -Force/);
+    }
   });
 }
 function cloudCommand(dir,name,body){
@@ -985,6 +1001,27 @@ function cloudFixture(t){
     GITHUB_REPOSITORY:'fixture/build',GITHUB_RUN_ID:'100',RUNNER_LABEL:'cb-test',INSTANCE_NAME:'cb-test'},
     calls:()=>fs.readFileSync(log,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)};
 }
+test('Windows provision passes a wait deadline below the JIT token lifetime',linux,t=>{
+  const {dir,env,calls}=cloudFixture(t),local=dir+'/.github/scripts';
+  fs.mkdirSync(local,{recursive:true});
+  fs.symlinkSync(path.join(repo,'.github/cloud-init'),dir+'/.github/cloud-init');
+  for(const file of ['generate-jit.sh','render-cloud-init.sh','gcp-provision-vm.sh'])
+    fs.symlinkSync(scripts+'/'+file,local+'/'+file);
+  cloudCommand(local,'wait-for-runner.sh','');
+  cloudCommand(dir,'gh','console.log(a.includes(".tag_name")?"v2.123.4":"YQ==");');
+  cloudCommand(dir,'gcloud','');
+  const action=yamlFile(path.join(repo,'.github/actions/gcp-runner/action.yml'));
+  const step=action.runs.steps.find(s=>s.if==="inputs.operation == 'provision'");
+  const res=spawnSync('bash',['-c',step.run],{cwd:dir,encoding:'utf8',env:{...env,GCP_PLATFORM:'windows-x64',
+    MACHINE_X64:'fixture',REGION_X64:'region',JIT_RUNNER_NAME:'cb-test',RUNNER_TEMP:dir,GCP_CACHE_BUCKET:''}});
+  assert.equal(res.status,0,res.stderr);
+  const waits=calls().filter(a=>a[0]==='wait-for-runner.sh');
+  assert.equal(waits.length,1);
+  assert.deepEqual(waits[0].slice(1,3),[env.GITHUB_REPOSITORY,'cb-test']);
+  const timeout=waits[0][3];
+  assert.match(timeout,/^[1-9][0-9]*$/);
+  assert.ok(Number(timeout)<3600,'Windows wait in seconds: '+timeout);
+});
 test('GCP create selects OS images, disk, capacity model and fallback zone',linux,t=>{
   for(const [os,arch,model,image,key] of [['linux','x64','spot','ubuntu-2404-lts-amd64','user-data'],
     ['linux','arm64','standard','ubuntu-2404-lts-arm64','user-data'],['windows','x64','spot','windows-2025','windows-startup-script-ps1']]){
@@ -1013,12 +1050,14 @@ test('JIT registration validates OS/arch and sends the unique job label',linux,t
   }
   assert.equal(calls().length,2);
 });
+function runnerVm(name,repo,created,run){
+  return {name,labels:{app:'cjcj-build','managed-by':'github-actions','github-run-id':run},
+    metadata:{items:Object.entries({runner_label:name,github_repository:repo,created_at:created}).map(([key,value])=>({key,value}))}};
+}
 test('reaper deletes only expired owned VMs of completed runs and unregisters the runner',linux,t=>{
   const {dir,env,calls}=cloudFixture(t);
-  const vm=(name,repo,created,run)=>({name,labels:{app:'cjcj-build','managed-by':'github-actions','github-run-id':run},
-    metadata:{items:Object.entries({runner_label:name,github_repository:repo,created_at:created}).map(([key,value])=>({key,value}))}});
   const old='2001-01-01T00:00:00Z',now=new Date().toISOString(),r=env.GITHUB_REPOSITORY;
-  const rows=[vm('cb-old',r,old,'100'),vm('cb-fresh',r,now,'101'),vm('cb-foreign','fixture/other',old,'102'),vm('cb-busy',r,old,'103'),vm('cb-deleted',r,old,'104')];
+  const rows=[runnerVm('cb-old',r,old,'100'),runnerVm('cb-fresh',r,now,'101'),runnerVm('cb-foreign','fixture/other',old,'102'),runnerVm('cb-busy',r,old,'103'),runnerVm('cb-deleted',r,old,'104')];
   cloudCommand(dir,'gcloud','const rows='+JSON.stringify(rows)+';\n'+
     'if(a[2]==="list")console.log(a.includes("--format=json")?JSON.stringify(rows):"region-b");'+
     'else if(a[2]==="describe")console.log(JSON.stringify(rows.find(r=>r.name===a[3])));'+
@@ -1034,6 +1073,27 @@ test('reaper deletes only expired owned VMs of completed runs and unregisters th
   const reject=spawnSync(scripts+'/gcp-teardown.sh',[r,'cb-foreign','102'],{env,encoding:'utf8'});
   assert.notEqual(reject.status,0);assert.match(reject.stderr,/Ownership mismatch/);
   assert.equal(calls().filter(a=>a.includes('delete')).length,2);
+});
+test('reaper filters missing run IDs before TSV and rejects empty timestamps before date',linux,t=>{
+  const {dir,env,calls}=cloudFixture(t),r=env.GITHUB_REPOSITORY,old='2001-01-01T00:00:00Z';
+  // Without the run-ID filter the first VM serializes as name<TAB><TAB>timestamp.
+  const inventory=[runnerVm('cb-missing',r,old),runnerVm('cb-text',r,old,'bad'),runnerVm('cb-good',r,old,'105')];
+  cloudCommand(dir,'gcloud','console.log(fs.readFileSync(process.env.INVENTORY,"utf8"));');
+  cloudCommand(dir,'gh','console.log("in_progress");');
+  cloudCommand(dir,'date','const d=require("node:child_process").spawnSync("/usr/bin/date",a,{stdio:"inherit"});process.exit(d.status);');
+  function reap(rows){
+    const file=dir+'/inventory.json';
+    put(file,JSON.stringify(rows));
+    return spawnSync(scripts+'/gcp-reap-orphans.sh',[],{env:{...env,INVENTORY:file},encoding:'utf8'});
+  }
+  const skipped=reap(inventory);
+  assert.equal(skipped.status,0,skipped.stderr);
+  const invalid=reap([runnerVm('cb-no-time',r,'','106')]);
+  assert.deepEqual(calls().filter(a=>a[0]==='date'&&a.includes('-d')),[['date','-u','-d',old,'+%s']]);
+  assert.deepEqual(calls().filter(a=>a[0]==='gh'),[['gh','api','/repos/'+r+'/actions/runs/105','--jq','.status']]);
+  assert.ok(calls().filter(a=>a[0]==='gcloud').every(a=>a[3]==='list'));
+  assert.equal(invalid.status,1);
+  assert.match(invalid.stderr,/^Invalid metadata for cb-no-time$/m);
 });
 
 

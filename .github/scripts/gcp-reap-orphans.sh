@@ -8,11 +8,13 @@ instances=$(gcloud compute instances list --project="$GCP_PROJECT_ID" \
   --filter='labels.app=cjcj-build AND labels.managed-by=github-actions' --format=json)
 rows=$(jq -r --arg repo "$GITHUB_REPOSITORY" '.[] |
   (.metadata.items // [] | from_entries) as $m |
-  select($m.github_repository == $repo and $m.runner_label == .name and $m.created_at) |
+  select($m.github_repository == $repo and $m.runner_label == .name and $m.created_at
+    and (.labels["github-run-id"] // "" | test("^[0-9]+$"))) |
   [.name,.labels["github-run-id"],$m.created_at] | @tsv' <<< "$instances")
 rc=0
 while IFS=$'\t' read -r name run created; do
   [[ -n $name ]] || continue
+  [[ -n $run && -n $created ]] || { echo "Invalid metadata for $name" >&2; rc=1; continue; }
   ts=$(date -u -d "$created" +%s) || { echo "Invalid creation time for $name" >&2; rc=1; continue; }
   (( ts < cutoff )) || continue
   # An active build is not an orphan. Only act on an authoritative run result.
