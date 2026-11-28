@@ -26,4 +26,4 @@ jobs:
           PY
       - name: Check runner scripts
         run: for script in .github/scripts/*.sh; do bash -n "$script"; done
-      - run: node --test tests/sdk_build/stages.test.mjs
+      - run: node --test tests/sdk_build/*.test.mjs
